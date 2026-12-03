@@ -40,7 +40,7 @@ except ImportError:
 @dataclass
 class Config:
     """Application configuration"""
-    CLI_VERSION: str = "0.7.0"
+    CLI_VERSION: str = "0.7.1"
     NAME: str = "WPSec"
     CLI_NAME: str = "WPSec CLI"
     API_VERSION: str = "v1"
@@ -65,6 +65,7 @@ class ErrorMessages(Enum):
     HTTP_ERROR = "🚨 Error: HTTP {code} - {message}"
     UNEXPECTED_STATUS = "⚠️  Warning: Unexpected status code {code} for {url}"
     PREMIUM_REQUIRED = "🔐 Error: Changing the scan schedule is a Premium feature. Upgrade at https://wpsec.com"
+    PLAN_LIMIT = "🔐 Error: Your plan does not cover another site. Upgrade at https://wpsec.com"
 
 
 # Emojis for different actions
@@ -261,7 +262,22 @@ class WPSecClient:
         
         response = self._make_request("GET", url)
         return response.json()
-    
+
+    @staticmethod
+    def _api_message(response: requests.Response) -> Optional[str]:
+        """The human-readable message in an API error body, if it has one"""
+        try:
+            data = response.json()
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        for key in ("errors", "message"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
     def add_site(self, title: str, url: str) -> Dict[str, Any]:
         """Add a site to the account"""
         # Validate and clean inputs
@@ -343,9 +359,15 @@ class WPSecClient:
         api_url = f"{self.config.API_BASE_URL}/{self.config.API_VERSION}/sites"
         payload = {"title": title, "url": url}
 
-        # 422 = Laravel validation failure (e.g. duplicate URL); allow it through
+        # 422 = validation failure (e.g. duplicate URL); allow it through
         # so we can surface a friendly message instead of a raw HTTP error.
-        response = self._make_request("POST", api_url, data=payload, expected_codes=[200, 201, 422])
+        # 403 = the account's plan does not cover another site (the free plan
+        # covers one site). The server's message says what applies, so show it.
+        response = self._make_request("POST", api_url, data=payload, expected_codes=[200, 201, 403, 422])
+
+        if response.status_code == 403:
+            message = self._api_message(response)
+            raise WPSecAPIError(f"{Emojis.LOCK} Error: {message}" if message else ErrorMessages.PLAN_LIMIT.value)
 
         if b'been taken' in response.content or b'already exists' in response.content:
             raise WPSecAPIError(f"{ErrorMessages.SITE_EXISTS.value}: {title} ({url})")
