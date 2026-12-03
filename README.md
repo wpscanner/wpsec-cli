@@ -151,6 +151,9 @@ python wpsec-cli.py CLIENT_ID CLIENT_SECRET add_site "Site Title" "https://examp
 - `title` - Descriptive name for the site
 - `url` - Full URL including http:// or https://
 
+The free plan covers one site. If your plan does not cover another site, `add_site`
+prints the reason (for example, that the free plan covers one site) and nothing is added.
+
 #### `delete_site` (aliases: `ds`, `del`)
 Remove a WordPress site from your account. This is a soft delete on the server (the
 site is hidden and stops being scanned; its scan history is preserved).
@@ -423,7 +426,10 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## 📊 Version History
 
-### v0.7.0 (Current)
+### v0.7.1 (Current)
+- `add_site` shows a clear message when your plan does not cover another site, instead of a raw HTTP 403 error
+
+### v0.7.0
 - Added `set_schedule` command to change a site's scan frequency (aliases: `ss`, `schedule`)
 - `get_sites` now shows each site's schedule
 
