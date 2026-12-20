@@ -12,9 +12,10 @@ import logging
 import sys
 import time
 import html
+import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 from urllib.parse import urlparse
 
 import requests
@@ -40,7 +41,7 @@ except ImportError:
 @dataclass
 class Config:
     """Application configuration"""
-    CLI_VERSION: str = "0.7.1"
+    CLI_VERSION: str = "0.8.0"
     NAME: str = "WPSec"
     CLI_NAME: str = "WPSec CLI"
     API_VERSION: str = "v1"
@@ -87,11 +88,38 @@ class Emojis:
     TRASH = "🗑️"
     SPARKLE = "✨"
     CALENDAR = "📅"
+    ACCOUNT = "👤"
+    PAUSE = "⏸️"
 
 
 # Scan cadences accepted by the API. Validated client-side so a typo fails fast
 # instead of costing a round trip.
 SCHEDULES = ("daily", "weekly", "monthly")
+
+# Report statuses the report-list endpoints can filter on. Sites and report rows
+# may also carry "unknown", which is not a filter value.
+REPORT_STATUSES = ("pending", "secure", "vulnerable", "error", "incomplete", "needs_review")
+
+# Report-list page size bounds (per_page) enforced by the API.
+PER_PAGE_MAX = 100
+
+# Public report ids are alphanumeric. The length has changed over time (older ids
+# are 32 hex characters, newer ones shorter), so only the character set and a sane
+# length are checked here; the API decides whether the id exists.
+REPORT_ID_RE = re.compile(r'^[A-Za-z0-9]{8,64}$')
+
+# Returned by WPSecClient.report_page when a response carries no next_cursor field.
+NO_CURSOR = object()
+
+# Colour per scan status, for tables.
+STATUS_COLORS = {
+    'secure': Fore.GREEN,
+    'vulnerable': Fore.RED,
+    'error': Fore.YELLOW,
+    'incomplete': Fore.YELLOW,
+    'needs_review': Fore.MAGENTA,
+    'pending': Fore.CYAN,
+}
 
 
 # ASCII art banner with color
@@ -256,12 +284,51 @@ class WPSecClient:
         except WPSecAPIError:
             return {'status': 'error', 'response_time': time.time() - start_time}
     
+    def _url(self, path: str) -> str:
+        """Absolute URL of an API path such as 'sites/12'"""
+        return f"{self.config.API_BASE_URL}/{self.config.API_VERSION}/{path}"
+
+    @staticmethod
+    def _site_id(site_id: Any) -> str:
+        """Validate a site id from the command line; site ids are numeric"""
+        site_id = str(site_id).strip()
+        if not site_id.isdigit():
+            raise WPSecAPIError(
+                f"{Emojis.WARNING} Invalid site ID: '{site_id}'\n"
+                f"{Emojis.INFO} Site IDs are numeric (see 'get_sites')."
+            )
+        return site_id
+
+    @staticmethod
+    def _site_not_found(site_id: str, detail: str = "") -> WPSecAPIError:
+        return WPSecAPIError(
+            f"{Emojis.SEARCH} Site not found: {site_id}{detail}\n"
+            f"{Emojis.INFO} Use 'get_sites' to list your site IDs."
+        )
+
+    @staticmethod
+    def _json(response: requests.Response) -> Any:
+        """Decode a JSON body, or fail with a readable error"""
+        try:
+            return response.json()
+        except ValueError:
+            raise WPSecAPIError(f"{ErrorMessages.INVALID_JSON.value}:\n{response.text[:500]}")
+
+    def get_account(self) -> Dict[str, Any]:
+        """Plan and site allowance of the account the token belongs to"""
+        return self._json(self._make_request("GET", self._url("account")))
+
     def get_sites(self) -> List[Dict[str, Any]]:
         """Get a list of sites from the API"""
-        url = f"{self.config.API_BASE_URL}/{self.config.API_VERSION}/sites"
-        
-        response = self._make_request("GET", url)
-        return response.json()
+        return self._json(self._make_request("GET", self._url("sites")))
+
+    def get_site(self, site_id: str) -> Dict[str, Any]:
+        """Get one site, including the id of its newest report"""
+        site_id = self._site_id(site_id)
+        response = self._make_request("GET", self._url(f"sites/{site_id}"), expected_codes=[200, 404])
+        if response.status_code == 404:
+            raise self._site_not_found(site_id)
+        return self._json(response)
 
     @staticmethod
     def _api_message(response: requests.Response) -> Optional[str]:
@@ -369,11 +436,14 @@ class WPSecClient:
             message = self._api_message(response)
             raise WPSecAPIError(f"{Emojis.LOCK} Error: {message}" if message else ErrorMessages.PLAN_LIMIT.value)
 
-        if b'been taken' in response.content or b'already exists' in response.content:
+        if b'been taken' in response.content or b'already exists' in response.content \
+                or b'already actively monitored' in response.content:
             raise WPSecAPIError(f"{ErrorMessages.SITE_EXISTS.value}: {title} ({url})")
 
-        if b'"Site added"' in response.content:
-            return {'status': 'added', 'title': title, 'url': url}
+        # 201 means added, or restored when the URL belonged to a site removed earlier.
+        if response.status_code == 201 or b'"Site added"' in response.content:
+            restored = b'restored' in response.content.lower()
+            return {'status': 'restored' if restored else 'added', 'title': title, 'url': url}
 
         if b'Error' in response.content or response.status_code == 422:
             raise WPSecAPIError(f"{Emojis.ERROR} Error in response: {response.content.decode('utf-8')}")
@@ -383,32 +453,17 @@ class WPSecClient:
 
     def delete_site(self, site_id: str) -> Dict[str, Any]:
         """Remove a site from the account (soft delete on the server side)"""
-        site_id = str(site_id).strip()
-        if not site_id.isdigit():
-            raise WPSecAPIError(
-                f"{Emojis.WARNING} Invalid site ID: '{site_id}'\n"
-                f"{Emojis.INFO} Site IDs are numeric (see 'get_sites')."
-            )
-
-        url = f"{self.config.API_BASE_URL}/{self.config.API_VERSION}/sites/{site_id}"
-        response = self._make_request("DELETE", url, expected_codes=[200, 202, 204, 404])
+        site_id = self._site_id(site_id)
+        response = self._make_request("DELETE", self._url(f"sites/{site_id}"), expected_codes=[200, 202, 204, 404])
 
         if response.status_code == 404:
-            raise WPSecAPIError(
-                f"{Emojis.SEARCH} Site not found: {site_id}\n"
-                f"{Emojis.INFO} Use 'get_sites' to list your site IDs."
-            )
+            raise self._site_not_found(site_id)
 
         return {'status': 'removed', 'id': site_id}
 
     def set_schedule(self, site_id: str, schedule: str) -> Dict[str, Any]:
         """Change how often a site is scanned. Premium accounts only."""
-        site_id = str(site_id).strip()
-        if not site_id.isdigit():
-            raise WPSecAPIError(
-                f"{Emojis.WARNING} Invalid site ID: '{site_id}'\n"
-                f"{Emojis.INFO} Site IDs are numeric (see 'get_sites')."
-            )
+        site_id = self._site_id(site_id)
 
         schedule = schedule.strip().lower()
         if schedule not in SCHEDULES:
@@ -428,17 +483,10 @@ class WPSecClient:
             raise WPSecAPIError(ErrorMessages.PREMIUM_REQUIRED.value)
 
         if response.status_code == 404:
-            raise WPSecAPIError(
-                f"{Emojis.SEARCH} Site not found: {site_id}\n"
-                f"{Emojis.INFO} Use 'get_sites' to list your site IDs."
-            )
+            raise self._site_not_found(site_id)
 
         if response.status_code == 422:
-            try:
-                message = response.json().get('message', response.text)
-            except json.JSONDecodeError:
-                message = response.text
-            raise WPSecAPIError(f"{Emojis.ERROR} {message}")
+            raise WPSecAPIError(f"{Emojis.ERROR} {self._api_message(response) or response.text}")
 
         try:
             data = response.json()
@@ -451,28 +499,112 @@ class WPSecClient:
             'schedule': data.get('schedule', schedule),
         }
 
-    def list_reports(self, page: int = 1) -> Dict[str, Any]:
-        """List reports from the API"""
-        url = f"{self.config.API_BASE_URL}/{self.config.API_VERSION}/reports?page={page}"
-        
-        response = self._make_request("GET", url)
-        return response.json()
-    
+    def list_reports(self, page: Optional[int] = None, per_page: Optional[int] = None,
+                     site_id: Optional[str] = None, status: Optional[str] = None,
+                     since: Optional[str] = None, order: Optional[str] = 'desc',
+                     cursor: Optional[int] = None) -> Dict[str, Any]:
+        """One page of scan reports.
+
+        With site_id this uses GET /v1/sites/{id}/reports, which answers 404 for a
+        site that is not on the account, instead of an empty list. cursor switches to
+        cursor paging (newest first, no total count); the API ignores order then.
+        """
+        params: Dict[str, Any] = {}
+        if cursor is not None:
+            params['cursor'] = cursor
+        else:
+            if page is not None:
+                params['page'] = page
+            if order:
+                params['order'] = order
+        if per_page is not None:
+            params['per_page'] = per_page
+        if status:
+            params['status'] = status
+        if since:
+            params['since'] = since
+
+        if site_id is not None:
+            site_id = self._site_id(site_id)
+            path = f"sites/{site_id}/reports"
+        else:
+            path = "reports"
+
+        response = self._make_request("GET", self._url(path), params=params, expected_codes=[200, 404, 422])
+        if response.status_code == 404:
+            raise self._site_not_found(site_id) if site_id is not None else WPSecAPIError(
+                f"{Emojis.ERROR} The API has no report list at {response.url}")
+        if response.status_code == 422:
+            raise WPSecAPIError(
+                f"{Emojis.WARNING} The API rejected the report filters: "
+                f"{self._api_message(response) or response.text}"
+            )
+        return self._json(response)
+
+    @staticmethod
+    def report_page(payload: Any) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Any]:
+        """Rows, pagination info and next cursor of one report-list response.
+
+        GET /v1/reports puts the rows under numeric keys inside "data", next to a
+        "paginate" object; GET /v1/sites/{id}/reports returns "data" as a list with
+        "paginate" beside it. Both shapes are accepted, and next_cursor is looked for
+        at the top level and inside "paginate" and "data". The cursor comes back as
+        NO_CURSOR when the response has no next_cursor key at all, so a caller can
+        tell "last page" (None) from "this response does not do cursors".
+        """
+        if not isinstance(payload, dict):
+            return [], {}, NO_CURSOR
+        data = payload.get('data')
+        paginate: Dict[str, Any] = {}
+        if isinstance(data, list):
+            rows = data
+        elif isinstance(data, dict):
+            rows = list(data.values())
+            if isinstance(data.get('paginate'), dict):
+                paginate = data['paginate']
+        else:
+            rows = []
+        if not paginate and isinstance(payload.get('paginate'), dict):
+            paginate = payload['paginate']
+
+        next_cursor: Any = NO_CURSOR
+        for holder in (payload, paginate, data):
+            if isinstance(holder, dict) and 'next_cursor' in holder:
+                next_cursor = holder['next_cursor']
+                break
+
+        rows = [r for r in rows if isinstance(r, dict) and 'reportId' in r]
+        return rows, paginate, next_cursor
+
+    def get_latest_report(self, site_id: str, include_body: bool = False) -> Dict[str, Any]:
+        """Newest report of one site; with include_body the full report is under 'report'"""
+        site_id = self._site_id(site_id)
+        params = {'include': 'body'} if include_body else None
+        response = self._make_request("GET", self._url(f"sites/{site_id}/reports/latest"),
+                                      params=params, expected_codes=[200, 404])
+        if response.status_code == 404:
+            raise self._site_not_found(site_id, ", or it has no report yet")
+        return self._json(response)
+
     def get_report(self, report_id: str) -> Dict[str, Any]:
         """Get a report from the API"""
-        # Validate report ID format (assuming it should be a 32-char hex string)
         report_id = report_id.strip()
-        if len(report_id) != 32 or not all(c in '0123456789abcdefABCDEF' for c in report_id):
+        if not REPORT_ID_RE.match(report_id):
             self.logger.warning(f"Report ID '{report_id}' doesn't look like a valid format")
             raise WPSecAPIError(
                 f"{Emojis.WARNING} Invalid report ID format: '{report_id}'\n"
-                f"{Emojis.INFO} Report IDs should be 32 character hexadecimal strings."
+                f"{Emojis.INFO} Report IDs are letters and digits only (see 'list_reports')."
             )
-        
-        url = f"{self.config.API_BASE_URL}/{self.config.API_VERSION}/report/{report_id}"
-        
-        response = self._make_request("GET", url)
-        
+
+        url = self._url(f"report/{report_id}")
+
+        response = self._make_request("GET", url, expected_codes=[200, 404])
+        if response.status_code == 404:
+            raise WPSecAPIError(
+                f"{Emojis.SEARCH} Report not found: {report_id}\n"
+                f"{Emojis.INFO} Reports listed with 'summary only' have no full report to fetch."
+            )
+
         # Check content type
         content_type = response.headers.get('Content-Type', '')
         if 'text/html' in content_type:
@@ -489,7 +621,6 @@ class WPSecClient:
             
             error_msg = None
             for pattern, format_str in error_patterns:
-                import re
                 match = re.search(pattern, html_text, re.IGNORECASE)
                 if match:
                     error_msg = format_str.format(*match.groups())
@@ -584,7 +715,11 @@ class WPSecCLI:
             'lr': 'list_reports',
             'reports': 'list_reports',
             'gr': 'get_report',
-            'report': 'get_report'
+            'report': 'get_report',
+            'acc': 'account',
+            'plan': 'account',
+            'site': 'get_site',
+            'latest': 'latest_report',
         }
         
         if args.action in action_aliases:
@@ -684,10 +819,19 @@ class WPSecCLI:
         
         # Ping command
         subparsers.add_parser("ping", help=f"{Emojis.PING} Ping the API", aliases=['p'], parents=[common])
-        
+
+        # Account command
+        subparsers.add_parser("account", help=f"{Emojis.ACCOUNT} Show your plan and site allowance",
+                              aliases=['acc', 'plan'], parents=[common])
+
         # Get sites command
         subparsers.add_parser("get_sites", help=f"{Emojis.SITE} Get all sites", aliases=['gs', 'sites'], parents=[common])
-        
+
+        # Get site command
+        get_site_parser = subparsers.add_parser("get_site", help=f"{Emojis.SEARCH} Show one site and its newest report",
+                                                aliases=['site'], parents=[common])
+        get_site_parser.add_argument("site_id", help="Site ID (numeric, from get_sites)")
+
         # Add site command
         add_site_parser = subparsers.add_parser("add_site", help=f"{Emojis.ADD} Add a new site", aliases=['as', 'add'], parents=[common])
         add_site_parser.add_argument("title", help="Site title")
@@ -701,23 +845,64 @@ class WPSecCLI:
         set_schedule_parser = subparsers.add_parser(
             "set_schedule",
             help=f"{Emojis.CALENDAR} Change how often a site is scanned (Premium)",
-            aliases=['ss', 'schedule']
+            aliases=['ss', 'schedule'],
+            parents=[common]
         )
         set_schedule_parser.add_argument("site_id", help="Site ID (numeric, from get_sites)")
         set_schedule_parser.add_argument("schedule", choices=SCHEDULES, help="How often to scan the site")
 
         # List reports command
-        list_reports_parser = subparsers.add_parser("list_reports", help=f"{Emojis.LIST} List all reports", aliases=['lr', 'reports'], parents=[common])
+        list_reports_parser = subparsers.add_parser("list_reports", help=f"{Emojis.LIST} List reports, newest first",
+                                                    aliases=['lr', 'reports'], parents=[common])
         list_reports_parser.add_argument(
-            "-p", "--page", type=int, default=1, help="Page number (default: 1)"
+            "-p", "--page", type=self._positive_int, default=1, help="Page number (default: 1)"
         )
-        
+        list_reports_parser.add_argument(
+            "-n", "--per-page", type=self._per_page, default=None,
+            help=f"Reports per page, 1-{PER_PAGE_MAX} (API default: 50)"
+        )
+        list_reports_parser.add_argument("-s", "--site", dest="site_id", metavar="SITE_ID",
+                                         help="Only reports of this site (ID from get_sites)")
+        list_reports_parser.add_argument("--status", choices=REPORT_STATUSES, help="Only reports with this status")
+        list_reports_parser.add_argument("--since", metavar="DATE",
+                                         help="Only reports created at or after this date or date-time, UTC "
+                                              "(e.g. 2026-12-01)")
+        list_reports_parser.add_argument("--oldest-first", action="store_true",
+                                         help="Oldest report first instead of newest first")
+        list_reports_parser.add_argument("-a", "--all", action="store_true",
+                                         help="Fetch every page (cursor paging) instead of one page")
+
         # Get report command
         get_report_parser = subparsers.add_parser("get_report", help=f"{Emojis.REPORT} Get a specific report", aliases=['gr', 'report'], parents=[common])
-        get_report_parser.add_argument("report_id", help="Report ID (32 character hex string)")
+        get_report_parser.add_argument("report_id", help="Report ID (from list_reports)")
         get_report_parser.add_argument('-o', '--output', help='Output to file instead of stdout')
-        
+
+        # Latest report command
+        latest_parser = subparsers.add_parser("latest_report", help=f"{Emojis.REPORT} Show the newest report of a site",
+                                              aliases=['latest'], parents=[common])
+        latest_parser.add_argument("site_id", help="Site ID (numeric, from get_sites)")
+        latest_parser.add_argument('-b', '--body', action='store_true',
+                                   help='Include the full report and print it as JSON')
+        latest_parser.add_argument('-o', '--output', help='With --body: write the JSON to this file instead of stdout')
+
         return parser
+
+    @staticmethod
+    def _positive_int(value: str) -> int:
+        try:
+            number = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"'{value}' is not a whole number")
+        if number < 1:
+            raise argparse.ArgumentTypeError("must be 1 or more")
+        return number
+
+    @classmethod
+    def _per_page(cls, value: str) -> int:
+        number = cls._positive_int(value)
+        if number > PER_PAGE_MAX:
+            raise argparse.ArgumentTypeError(f"must be {PER_PAGE_MAX} or less")
+        return number
     
     def _action_ping(self, args):
         """Handle ping action"""
@@ -738,13 +923,73 @@ class WPSecCLI:
         else:
             print(f"{Fore.RED}{ErrorMessages.API_DOWN.value}{Style.RESET_ALL}")
     
+    def _action_account(self, args):
+        """Handle account action"""
+        if not self.quiet_mode:
+            print(f"{Fore.CYAN}{Emojis.ACCOUNT} Fetching account...{Style.RESET_ALL}\n")
+        account = self.client.get_account()
+        sites = account.get('sites') or {}
+        used = sites.get('used')
+        limit = sites.get('limit')  # null: the plan has no fixed number of sites
+        can_add = account.get('canAddSite')
+        change_schedule = (account.get('features') or {}).get('changeSchedule')
+
+        if self.quiet_mode:
+            print("\t".join([
+                str(account.get('plan', 'N/A')),
+                str(used) if used is not None else 'N/A',
+                str(limit) if limit is not None else 'none',
+                self._flag(can_add),
+                self._flag(change_schedule),
+            ]))
+            return
+
+        used_text = str(used) if used is not None else '?'
+        sites_text = f"{used_text} of {limit} used" if limit is not None else f"{used_text} used (no fixed limit)"
+        can_add_text = self._yes_no(can_add)
+        if can_add is False:
+            can_add_text += " (upgrade at https://wpsec.com)"
+        self._print_fields([
+            ("Plan", str(account.get('plan', 'N/A'))),
+            ("Sites", sites_text),
+            ("Can add a site", can_add_text),
+            ("Change schedule", self._yes_no(change_schedule)),
+        ])
+
     def _action_get_sites(self, args):
         """Handle get_sites action"""
         if not self.quiet_mode:
             print(f"{Fore.CYAN}{Emojis.SEARCH} Fetching sites...{Style.RESET_ALL}\n")
         sites = self.client.get_sites()
         self._pretty_print_sites(sites)
-    
+
+    def _action_get_site(self, args):
+        """Handle get_site action"""
+        if not self.quiet_mode:
+            print(f"{Fore.CYAN}{Emojis.SEARCH} Fetching site {args.site_id}...{Style.RESET_ALL}\n")
+        site = self.client.get_site(args.site_id)
+        fields = self._site_fields(site)
+        latest = site.get('latestReportId')
+
+        if self.quiet_mode:
+            print("\t".join(fields + [str(latest) if latest else 'N/A']))
+            return
+
+        site_id, name, url, schedule, status, last_scan, _ = fields
+        self._print_fields([
+            ("ID", site_id),
+            ("Title", name),
+            ("URL", url),
+            ("Schedule", schedule),
+            ("Status", status, STATUS_COLORS.get(status, '')),
+            ("Last scan", f"{last_scan} UTC" if site.get('lastScan') else "never"),
+            ("Paused", self._yes_no(site.get('paused'))),
+            ("Latest report", str(latest) if latest else "none yet"),
+        ])
+        if latest:
+            print(f"\n{Fore.CYAN}{Emojis.INFO} Full report: get_report {latest}  "
+                  f"(or: latest_report {site_id} --body){Style.RESET_ALL}")
+
     def _action_add_site(self, args):
         """Handle add_site action"""
         if not self.quiet_mode:
@@ -752,9 +997,12 @@ class WPSecCLI:
         result = self.client.add_site(args.title, args.url)
         if self.quiet_mode:
             print(f"{result['title']} ({result['url']})")
+        elif result['status'] == 'restored':
+            print(f"{Fore.GREEN}{Emojis.SUCCESS} Site restored: {result['title']} ({result['url']}). "
+                  f"It was removed earlier; its scan history is back.{Style.RESET_ALL}")
         else:
             print(f"{Fore.GREEN}{Emojis.SUCCESS} Site added: {result['title']} ({result['url']}){Style.RESET_ALL}")
-    
+
     def _action_delete_site(self, args):
         """Handle delete_site action"""
         if not self.quiet_mode:
@@ -778,113 +1026,183 @@ class WPSecCLI:
 
     def _action_list_reports(self, args):
         """Handle list_reports action"""
-        # First, get the first page to find total pages
         if not self.quiet_mode:
-            print(f"{Fore.CYAN}{Emojis.LIST} Fetching reports information...{Style.RESET_ALL}")
-        
-        # Get first page to get pagination info
-        first_page_data = self.client.list_reports(page=1)
-        
-        if 'data' not in first_page_data or 'paginate' not in first_page_data['data']:
-            print(f"{Fore.RED}{Emojis.ERROR} Error: Invalid response format{Style.RESET_ALL}")
+            print(f"{Fore.CYAN}{Emojis.LIST} Fetching reports...{Style.RESET_ALL}\n")
+        order = 'asc' if args.oldest_first else 'desc'
+        filters = {
+            'per_page': args.per_page,
+            'site_id': args.site_id,
+            'status': args.status,
+            'since': args.since,
+        }
+
+        if args.all:
+            rows = self._fetch_all_reports(filters)
+            if args.oldest_first:
+                rows.reverse()  # cursor paging is always newest first
+            self._pretty_print_reports(rows, order)
             return
-        
-        pagination_info = first_page_data['data']['paginate']
-        total_pages = pagination_info.get('last_page', 1)
-        total_reports = pagination_info.get('total', 0)
-        per_page = pagination_info.get('per_page', 50)
-        
-        # Calculate the actual page to fetch (reverse the page number)
-        # If user wants page 1, we fetch the last page
-        # If user wants page 2, we fetch the second-to-last page, etc.
-        actual_page = total_pages - args.page + 1
-        
-        if actual_page < 1 or actual_page > total_pages:
-            print(f"{Fore.RED}{Emojis.ERROR} Error: Page {args.page} is out of range. "
-                  f"Valid range is 1 to {total_pages}{Style.RESET_ALL}")
-            return
-        
-        # Fetch the reports
-        if not self.quiet_mode and actual_page != 1:
-            print(f"{Fore.CYAN}{Emojis.LIST} Fetching reports (page {args.page} of {total_pages})...{Style.RESET_ALL}\n")
-        
-        # If we already have the data (when actual_page is 1), use it
-        if actual_page == 1:
-            reports = first_page_data
-        else:
-            reports = self.client.list_reports(page=actual_page)
-        
-        # Check if we need to fetch additional reports to fill the page
-        # This happens when showing "page 1" (which is the last API page) and it has fewer than 50 reports
-        if 'data' in reports:
-            report_data = reports['data']
-            report_list = [r for r in report_data.values() if isinstance(r, dict) and 'reportId' in r]
-            
-            # If we're on user's page 1 and have less than full page, fetch previous API page too
-            if args.page == 1 and len(report_list) < per_page and actual_page > 1:
-                if not self.quiet_mode:
-                    print(f"{Fore.CYAN}{Emojis.LIST} Fetching additional reports...{Style.RESET_ALL}\n")
-                
-                # Fetch the previous API page
-                prev_page_data = self.client.list_reports(page=actual_page - 1)
-                if 'data' in prev_page_data:
-                    prev_report_list = [r for r in prev_page_data['data'].values() 
-                                      if isinstance(r, dict) and 'reportId' in r]
-                    
-                    # Combine the reports: newest (from last page) + some from previous page
-                    needed = per_page - len(report_list)
-                    # Take the newest reports from the previous page
-                    additional_reports = prev_report_list[-needed:] if needed < len(prev_report_list) else prev_report_list
-                    
-                    # Combine: current page reports + additional reports
-                    combined_reports = report_list + additional_reports
-                    
-                    # Reverse to show newest first
-                    combined_reports.reverse()
-                    
-                    # Update the report data
-                    report_data.clear()
-                    for i, report in enumerate(combined_reports[:per_page]):  # Limit to per_page
-                        report_data[str(i)] = report
-            else:
-                # Just reverse the current page
-                report_list.reverse()
-                report_data.clear()
-                for i, report in enumerate(report_list):
-                    report_data[str(i)] = report
-        
-        # Print with the user's page number (not the actual fetched page)
-        self._pretty_print_reports(reports, args.page, total_pages)
-    
+
+        payload = self.client.list_reports(page=args.page, order=order, **filters)
+        rows, paginate, _ = self.client.report_page(payload)
+        self._pretty_print_reports(rows, order, page=args.page, paginate=paginate)
+
+    def _fetch_all_reports(self, filters: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Every report matching the filters, newest first, using cursor paging"""
+        filters = dict(filters, per_page=filters.get('per_page') or PER_PAGE_MAX)
+        rows: List[Dict[str, Any]] = []
+        cursor: Any = 0
+        seen = set()
+        while True:
+            payload = self.client.list_reports(cursor=cursor, **filters)
+            page_rows, _, next_cursor = self.client.report_page(payload)
+            rows.extend(page_rows)
+            if next_cursor is NO_CURSOR:
+                raise WPSecAPIError(
+                    f"{Emojis.ERROR} The API answered without a next_cursor, so --all cannot page "
+                    f"through the reports.\n{Emojis.INFO} Use -p/--page instead."
+                )
+            if next_cursor is None or not page_rows:
+                return rows
+            if next_cursor in seen:
+                raise WPSecAPIError(f"{Emojis.ERROR} The API returned cursor {next_cursor} twice; stopping.")
+            seen.add(next_cursor)
+            cursor = next_cursor
+
     def _action_get_report(self, args):
         """Handle get_report action"""
         if not self.quiet_mode:
             print(f"{Fore.CYAN}{Emojis.REPORT} Fetching report {args.report_id}...{Style.RESET_ALL}\n")
         report = self.client.get_report(args.report_id)
-        
-        # Pretty print JSON with syntax highlighting if possible
-        json_str = json.dumps(report, indent=4)
-        
-        # Handle output to file if requested
-        if hasattr(args, 'output') and args.output:
+        self._output_json(report, args.output, "Report")
+
+    def _action_latest_report(self, args):
+        """Handle latest_report action"""
+        include_body = args.body or bool(args.output)  # a file only makes sense with the body
+        if not self.quiet_mode:
+            print(f"{Fore.CYAN}{Emojis.REPORT} Fetching the newest report of site {args.site_id}..."
+                  f"{Style.RESET_ALL}\n")
+        latest = self.client.get_latest_report(args.site_id, include_body=include_body)
+
+        if include_body:
+            if latest.get('report') is None:
+                raise WPSecAPIError(
+                    f"{Emojis.WARNING} The newest report of site {args.site_id} "
+                    f"({latest.get('reportId', '?')}, {latest.get('createdAt', '?')} UTC, "
+                    f"status {latest.get('status', '?')}) has no full report."
+                )
+            self._output_json(latest, args.output, "Report")
+            return
+
+        if self.quiet_mode:
+            print("\t".join(self._report_fields(latest)))
+            return
+
+        status = str(latest.get('status', 'N/A'))
+        has_body = latest.get('hasBody')
+        self._print_fields([
+            ("Report ID", str(latest.get('reportId', 'N/A'))),
+            ("Created at", f"{latest.get('createdAt', 'N/A')} UTC"),
+            ("Site ID", str(latest.get('siteId', 'N/A'))),
+            ("URL", str(latest.get('url') or 'N/A')),
+            ("Status", status, STATUS_COLORS.get(status, '')),
+            ("Full report", self._yes_no(has_body)),
+        ])
+        if has_body:
+            print(f"\n{Fore.CYAN}{Emojis.INFO} Full report: latest_report {args.site_id} --body  "
+                  f"(or: get_report {latest.get('reportId')}){Style.RESET_ALL}")
+
+    # --- output helpers -------------------------------------------------------
+
+    @staticmethod
+    def _flag(value: Any) -> str:
+        """true/false for scripts; N/A when the API did not say"""
+        if value is True:
+            return 'true'
+        if value is False:
+            return 'false'
+        return 'N/A'
+
+    @staticmethod
+    def _yes_no(value: Any) -> str:
+        if value is True:
+            return 'yes'
+        if value is False:
+            return 'no'
+        return 'unknown'
+
+    @staticmethod
+    def _site_fields(site: Dict[str, Any]) -> List[str]:
+        """id, name, url, schedule, status, lastScan, paused: the quiet-mode columns of a site"""
+        name = html.unescape(str(site.get('name') or site.get('title') or 'N/A'))
+        return [
+            str(site.get('id', 'N/A')),
+            name,
+            str(site.get('url') or site.get('title') or 'N/A'),
+            str(site.get('schedule') or 'N/A'),
+            str(site.get('status') or 'N/A'),
+            str(site.get('lastScan') or 'N/A'),
+            WPSecCLI._flag(site.get('paused')),
+        ]
+
+    @staticmethod
+    def _report_fields(report: Dict[str, Any]) -> List[str]:
+        """reportId, createdAt, url, status, siteId, hasBody: the quiet-mode columns of a report"""
+        return [
+            str(report.get('reportId', 'N/A')),
+            str(report.get('createdAt', 'N/A')),
+            str(report.get('url') or 'N/A'),
+            str(report.get('status') or 'N/A'),
+            str(report.get('siteId', 'N/A')),
+            WPSecCLI._flag(report.get('hasBody')),
+        ]
+
+    def _print_fields(self, fields: List[tuple]):
+        """Label/value lines; a field is (label, value) or (label, value, colour)"""
+        width = max(len(f[0]) for f in fields) + 2
+        for field in fields:
+            label, value = field[0], field[1]
+            colour = field[2] if len(field) > 2 else ''
+            value_text = f"{colour}{value}{Style.RESET_ALL}" if colour else value
+            print(f"{Fore.CYAN}{label + ':':<{width}}{Style.RESET_ALL}{value_text}")
+
+    def _print_table(self, headers: List[str], rows: List[List[Tuple[str, str]]]):
+        """A table with alternate rows dimmed. Each cell is (text, colour); the last
+        column is not padded, so long URLs do not push out trailing spaces."""
+        widths = [max([len(h)] + [len(row[i][0]) for row in rows]) + 2 for i, h in enumerate(headers)]
+        header = ''.join(f"{h:<{widths[i]}}" for i, h in enumerate(headers[:-1])) + headers[-1]
+        print(f"{Fore.CYAN}{Style.BRIGHT}{header}{Style.RESET_ALL}")
+        print(f"{Fore.BLUE}{'-' * (sum(widths[:-1]) + max(widths[-1], 40))}{Style.RESET_ALL}")
+        for n, row in enumerate(rows):
+            dim = Style.DIM if n % 2 else ''
+            line = dim
+            for i, (text, colour) in enumerate(row):
+                cell = text if i == len(row) - 1 else f"{text:<{widths[i]}}"
+                line += f"{colour}{cell}{Style.RESET_ALL}{dim}" if colour else cell
+            print(f"{line}{Style.RESET_ALL}")
+
+    def _output_json(self, data: Any, output: Optional[str], what: str):
+        """Print data as JSON, or write it to the output file"""
+        json_str = json.dumps(data, indent=4)
+
+        if output:
             try:
-                with open(args.output, 'w') as f:
+                with open(output, 'w') as f:
                     f.write(json_str)
-                if not self.quiet_mode:
-                    print(f"{Fore.GREEN}{Emojis.SUCCESS} Report saved to: {args.output}{Style.RESET_ALL}")
-                return
             except IOError as e:
                 print(f"{Fore.RED}{Emojis.ERROR} Error writing to file: {e}{Style.RESET_ALL}", file=sys.stderr)
                 sys.exit(1)
-        
-        # Print to stdout
+            if not self.quiet_mode:
+                print(f"{Fore.GREEN}{Emojis.SUCCESS} {what} saved to: {output}{Style.RESET_ALL}")
+            return
+
         if COLORAMA_AVAILABLE and not self.quiet_mode:
             # Simple JSON syntax highlighting
             json_str = json_str.replace(': true', f': {Fore.CYAN}true{Style.RESET_ALL}')
             json_str = json_str.replace(': false', f': {Fore.CYAN}false{Style.RESET_ALL}')
             json_str = json_str.replace(': null', f': {Fore.MAGENTA}null{Style.RESET_ALL}')
         print(json_str)
-    
+
     def _pretty_print_sites(self, sites: List[Dict[str, Any]]):
         """Print a list of sites in a pretty way"""
         if not sites:
@@ -892,109 +1210,98 @@ class WPSecCLI:
                 return
             print(f"{Fore.YELLOW}{Emojis.WARNING} No sites found.{Style.RESET_ALL}")
             return
-        
-        # Calculate column widths dynamically
-        id_width = max(len(str(site.get('id', ''))) for site in sites)
-        id_width = max(id_width, 2) + 2  # Minimum width of 2 for "ID" + padding
-        
-        # Unescape HTML entities for display
-        for site in sites:
-            if 'name' in site:
-                site['name'] = html.unescape(site['name'])
-            if 'title' in site:
-                site['title'] = html.unescape(site['title'])
-        
-        name_width = max(len(site.get('name', '')) for site in sites)
-        name_width = max(name_width, 5) + 2  # Minimum width of 5 for "Title" + padding
 
-        # The schedule column only appears if the API reported it, so output stays
-        # identical when talking to an API that doesn't return the field.
-        has_schedule = any(site.get('schedule') for site in sites)
-        schedule_width = 0
-        if has_schedule:
-            schedule_width = max(len(str(site.get('schedule', ''))) for site in sites)
-            schedule_width = max(schedule_width, 8) + 2  # Minimum width of 8 for "Schedule" + padding
-
-        # In quiet mode, just print basic info
+        # Quiet mode: fixed tab-separated columns, so scripts can cut by position
         if self.quiet_mode:
             for site in sites:
-                line = f"{site.get('id', 'N/A')}\t{site.get('name', 'N/A')}\t{site.get('url', site.get('title', 'N/A'))}"
-                if has_schedule:
-                    line += f"\t{site.get('schedule', 'N/A')}"
-                print(line)
+                print("\t".join(self._site_fields(site)))
             return
 
-        # Print header
-        schedule_header = f"{'Schedule':<{schedule_width}}" if has_schedule else ''
-        print(f"{Fore.CYAN}{Style.BRIGHT}{'ID':<{id_width}}{'Title':<{name_width}}{schedule_header}{'URL'}{Style.RESET_ALL}")
-        print(f"{Fore.BLUE}{'-' * id_width}{'-' * name_width}{'-' * schedule_width}{'-' * 40}{Style.RESET_ALL}")
+        # A column only appears if the API reported that field for some site.
+        has_schedule = any(site.get('schedule') for site in sites)
+        has_status = any(site.get('status') for site in sites)
+        has_last_scan = any('lastScan' in site for site in sites)
 
-        # Print sites
-        for i, site in enumerate(sites):
-            site_id = str(site.get('id', 'N/A'))
-            site_name = site.get('name', 'N/A')
-            site_url = site.get('url', site.get('title', 'N/A'))
-            site_schedule = f"{str(site.get('schedule', 'N/A')):<{schedule_width}}" if has_schedule else ''
+        headers = ['ID', 'Title']
+        headers += ['Schedule'] if has_schedule else []
+        headers += ['Status'] if has_status else []
+        headers += ['Last scan (UTC)'] if has_last_scan else []
+        headers += ['URL']
 
-            # Alternate row colors
-            if i % 2 == 0:
-                print(f"{site_id:<{id_width}}{site_name:<{name_width}}{site_schedule}{site_url}")
-            else:
-                print(f"{Style.DIM}{site_id:<{id_width}}{site_name:<{name_width}}{site_schedule}{site_url}{Style.RESET_ALL}")
+        rows = []
+        for site in sites:
+            site_id, name, url, schedule, status, last_scan, _ = self._site_fields(site)
+            row = [(site_id, ''), (name, '')]
+            if has_schedule:
+                row.append((schedule, ''))
+            if has_status:
+                row.append((status, STATUS_COLORS.get(status, '')))
+            if has_last_scan:
+                row.append((last_scan if site.get('lastScan') else 'never', ''))
+            row.append((f"{url}  ({Emojis.PAUSE} paused)" if site.get('paused') else url, ''))
+            rows.append(row)
 
+        self._print_table(headers, rows)
         print(f"\n{Fore.GREEN}{Emojis.SUCCESS} Total sites: {len(sites)}{Style.RESET_ALL}")
-    
-    def _pretty_print_reports(self, reports: Dict[str, Any], page: int, total_pages: int = None):
-        """Print a list of reports in a pretty way"""
-        if 'data' not in reports:
-            if not self.quiet_mode:
-                print(f"{Fore.RED}{Emojis.ERROR} Error: Invalid response format{Style.RESET_ALL}")
-            return
-        
-        report_data = reports['data']
-        report_list = [r for r in report_data.values() if isinstance(r, dict) and 'reportId' in r]
-        
+
+    def _pretty_print_reports(self, report_list: List[Dict[str, Any]], order: str,
+                              page: Optional[int] = None, paginate: Optional[Dict[str, Any]] = None):
+        """Print report rows; page and paginate describe the page when one page was fetched"""
+        paginate = paginate or {}
+        last_page = paginate.get('last_page')
+
         if not report_list:
-            if not self.quiet_mode:
+            if self.quiet_mode:
+                return
+            if page and isinstance(last_page, int) and last_page and page > last_page:
+                print(f"{Fore.RED}{Emojis.ERROR} Error: Page {page} is out of range. "
+                      f"Valid range is 1 to {last_page}{Style.RESET_ALL}")
+            elif page:
                 print(f"{Fore.YELLOW}{ErrorMessages.NO_REPORTS.value.format(page)}{Style.RESET_ALL}")
+            else:
+                print(f"{Fore.YELLOW}{Emojis.WARNING} No reports found.{Style.RESET_ALL}")
             return
-        
-        # In quiet mode, just print basic info
+
         if self.quiet_mode:
             for report in report_list:
-                print(f"{report.get('reportId', 'N/A')}\t{report.get('createdAt', 'N/A')}\t{report.get('url', 'N/A')}")
+                print("\t".join(self._report_fields(report)))
             return
-        
-        print(f"{Fore.GREEN}{Emojis.REPORT} Listing {len(report_list)} reports below (newest first):{Style.RESET_ALL}\n")
-        
-        # Print header
-        print(f"{Fore.CYAN}{Style.BRIGHT}{'Report ID':<35}{'Created at':<25}{'URL':<50}{Style.RESET_ALL}")
-        print(f"{Fore.BLUE}{'-' * 35}{'-' * 25}{'-' * 50}{Style.RESET_ALL}")
-        
-        # Print reports
-        for i, report in enumerate(report_list):
-            report_id = report.get('reportId', 'N/A')
-            created_at = report.get('createdAt', 'N/A')
-            url = report.get('url', 'N/A')
-            
-            # Alternate row colors
-            if i % 2 == 0:
-                print(f"{report_id:<35}{created_at:<25}{url:<50}")
-            else:
-                print(f"{Style.DIM}{report_id:<35}{created_at:<25}{url:<50}{Style.RESET_ALL}")
-        
-        # Print pagination info
-        if 'paginate' in report_data:
-            pagination = report_data['paginate']
-            if total_pages is None:
-                total_pages = pagination.get('last_page', '?')
-            total_reports = pagination.get('total', '?')
-            
+
+        direction = 'oldest first' if order == 'asc' else 'newest first'
+        print(f"{Fore.GREEN}{Emojis.REPORT} Listing {len(report_list)} reports below ({direction}):{Style.RESET_ALL}\n")
+
+        has_status = any(r.get('status') for r in report_list)
+        headers = ['Report ID', 'Created at (UTC)'] + (['Status'] if has_status else []) + ['URL']
+        rows = []
+        summary_only = 0
+        for report in report_list:
+            report_id, created_at, url, status, _, _ = self._report_fields(report)
+            row = [(report_id, ''), (created_at, '')]
+            if has_status:
+                row.append((status, STATUS_COLORS.get(status, '')))
+            if report.get('hasBody') is False:
+                summary_only += 1
+                url += "  (summary only)"
+            row.append((url, ''))
+            rows.append(row)
+        self._print_table(headers, rows)
+
+        if summary_only:
+            print(f"\n{Fore.YELLOW}{Emojis.INFO} {summary_only} report(s) marked 'summary only' have no full "
+                  f"report; get_report answers 404 for them.{Style.RESET_ALL}")
+
+        if page is None:
+            print(f"\n{Fore.CYAN}{Emojis.INFO} {len(report_list)} reports in total{Style.RESET_ALL}")
+            return
+
+        if paginate:
+            total_pages = last_page if last_page is not None else '?'
+            total_reports = paginate.get('total', '?')
             print(f"\n{Fore.CYAN}{Emojis.INFO} Page {page} of {total_pages} "
                   f"({total_reports} reports total){Style.RESET_ALL}")
-            
-            if page == 1 and total_pages != '?' and isinstance(total_pages, int) and total_pages > 1:
-                print(f"{Fore.YELLOW}{Emojis.INFO} Hint: Use -p/--page to paginate results{Style.RESET_ALL}")
+            if isinstance(last_page, int) and page < last_page:
+                print(f"{Fore.YELLOW}{Emojis.INFO} Hint: -p {page + 1} for the next page, "
+                      f"--all for every report{Style.RESET_ALL}")
 
 
 def main():
