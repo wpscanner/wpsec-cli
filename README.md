@@ -16,7 +16,8 @@ __ __ ___ __ ___ ___ __
 - 🚀 **Fast API Integration** - Direct connection to WPSec's security scanning API
 - 🌐 **Site Management** - Add, list and remove WordPress sites for monitoring
 - 📅 **Scan Scheduling** - Set how often a site is scanned: daily, weekly or monthly
-- 📊 **Report Management** - View detailed security reports with JSON output
+- 📊 **Report Management** - List reports newest first, filter by site, status or date, and view full reports as JSON
+- 👤 **Account Overview** - See your plan, how many sites it covers and whether you can add another
 - 🏓 **Health Monitoring** - Ping API endpoints to check service status
 - 🎨 **Colorized Output** - Beautiful terminal output with emojis and colors
 - 🔄 **Retry Logic** - Robust error handling with automatic retries
@@ -75,11 +76,23 @@ python wpsec-cli.py CLIENT_ID CLIENT_SECRET delete_site SITE_ID
 # Change how often a site is scanned (daily, weekly or monthly)
 python wpsec-cli.py CLIENT_ID CLIENT_SECRET set_schedule SITE_ID weekly
 
-# List security reports
+# Show your plan and site allowance
+python wpsec-cli.py CLIENT_ID CLIENT_SECRET account
+
+# Show one site, with its last scan and newest report
+python wpsec-cli.py CLIENT_ID CLIENT_SECRET get_site SITE_ID
+
+# List security reports (newest first)
 python wpsec-cli.py CLIENT_ID CLIENT_SECRET list_reports
+
+# Only the vulnerable reports of one site since 1 December
+python wpsec-cli.py CLIENT_ID CLIENT_SECRET list_reports --site SITE_ID --status vulnerable --since 2026-12-01
 
 # Get a specific report
 python wpsec-cli.py CLIENT_ID CLIENT_SECRET get_report REPORT_ID
+
+# Get the newest full report of a site
+python wpsec-cli.py CLIENT_ID CLIENT_SECRET latest_report SITE_ID --body
 ```
 
 ### Usage with Docker
@@ -124,24 +137,55 @@ Check if the WPSec API is responding.
 python wpsec-cli.py CLIENT_ID CLIENT_SECRET ping
 ```
 
+#### `account` (aliases: `acc`, `plan`)
+Show your plan, how many sites it covers and whether you can add another site.
+
+```bash
+python wpsec-cli.py CLIENT_ID CLIENT_SECRET account
+```
+
+```
+Plan:            premium
+Sites:           3 of 10 used
+Can add a site:  yes
+Change schedule: yes
+```
+
+A plan with no fixed number of sites shows `3 used (no fixed limit)`. With `--quiet`
+it prints `plan`, `used`, `limit` (`none` when there is no fixed limit), `canAddSite`
+and `changeSchedule`, separated by tabs.
+
 #### `get_sites` (aliases: `gs`, `sites`)
-List all WordPress sites in your account, including each site's scan schedule.
+List all WordPress sites in your account, with each site's scan schedule, the result
+of its most recent scan and when that scan ran.
 
 ```bash
 python wpsec-cli.py CLIENT_ID CLIENT_SECRET get_sites
 ```
 
 ```
-ID      Title                 Schedule  URL
---------------------------------------------------------------------------------
-50423   ISOC-SE               daily     https://isoc.se
-91818   ScanME                weekly    https://scanme.wpsec.com
+ID     Title    Schedule  Status      Last scan (UTC)      URL
+--------------------------------------------------------------------------------------
+50423  ISOC-SE  weekly    secure      2026-12-20 04:11:09  https://isoc.se
+91818  ScanME   daily     vulnerable  2026-12-19 22:01:00  https://scanme.wpsec.com
 ```
 
-With `--quiet`, each site prints as `id`, `name`, `url`, `schedule` separated by tabs.
+Paused sites are marked `(paused)` after the URL. With `--quiet`, each site prints as
+`id`, `name`, `url`, `schedule`, `status`, `lastScan`, `paused` separated by tabs (the
+first four columns are the same as before v0.8.0).
+
+#### `get_site` (alias: `site`)
+Show one site, including the ID of its newest report.
+
+```bash
+python wpsec-cli.py CLIENT_ID CLIENT_SECRET get_site SITE_ID
+```
+
+With `--quiet` it prints the `get_sites` columns followed by `latestReportId`.
 
 #### `add_site` (aliases: `as`, `add`)
-Add a new WordPress site for monitoring.
+Add a new WordPress site for monitoring. Adding the URL of a site you removed earlier
+restores that site, with its scan history.
 
 ```bash
 python wpsec-cli.py CLIENT_ID CLIENT_SECRET add_site "Site Title" "https://example.com"
@@ -153,6 +197,7 @@ python wpsec-cli.py CLIENT_ID CLIENT_SECRET add_site "Site Title" "https://examp
 
 The free plan covers one site. If your plan does not cover another site, `add_site`
 prints the reason (for example, that the free plan covers one site) and nothing is added.
+Run `account` first to see whether you can add another site.
 
 #### `delete_site` (aliases: `ds`, `del`)
 Remove a WordPress site from your account. This is a soft delete on the server (the
@@ -180,14 +225,26 @@ Setting a site to the schedule it already has succeeds and changes nothing. Use
 `get_sites` to see the current schedule of every site.
 
 #### `list_reports` (aliases: `lr`, `reports`)
-List security reports with pagination.
+List security reports, newest first, one page at a time.
 
 ```bash
 python wpsec-cli.py CLIENT_ID CLIENT_SECRET list_reports --page 1
+python wpsec-cli.py CLIENT_ID CLIENT_SECRET list_reports --site 50423 --status vulnerable
+python wpsec-cli.py CLIENT_ID CLIENT_SECRET --quiet list_reports --all --since 2026-12-01
 ```
 
 **Options:**
 - `--page`, `-p` - Page number (default: 1)
+- `--per-page`, `-n` - Reports per page, 1-100 (default: 50)
+- `--site`, `-s` - Only reports of this site (ID from `get_sites`)
+- `--status` - Only reports with this status: `pending`, `secure`, `vulnerable`, `error`, `incomplete` or `needs_review`
+- `--since` - Only reports created at or after this date or date-time, UTC (e.g. `2026-12-01`)
+- `--oldest-first` - Oldest report first
+- `--all`, `-a` - Fetch every matching report instead of one page
+
+Some reports have only a summary and no full report; they are marked `(summary only)`
+and `get_report` answers "not found" for them. With `--quiet`, each report prints as
+`reportId`, `createdAt`, `url`, `status`, `siteId`, `hasBody` separated by tabs.
 
 #### `get_report` (aliases: `gr`, `report`)
 Retrieve a specific security report.
@@ -200,7 +257,22 @@ python wpsec-cli.py CLIENT_ID CLIENT_SECRET get_report REPORT_ID
 - `--output`, `-o` - Save to file instead of stdout
 
 **Arguments:**
-- `report_id` - 32-character hexadecimal report identifier
+- `report_id` - Report ID, from `list_reports`, `get_site` or `latest_report`
+
+#### `latest_report` (alias: `latest`)
+Show the newest report of a site.
+
+```bash
+python wpsec-cli.py CLIENT_ID CLIENT_SECRET latest_report SITE_ID
+python wpsec-cli.py CLIENT_ID CLIENT_SECRET latest_report SITE_ID --body -o latest.json
+```
+
+**Options:**
+- `--body`, `-b` - Include the full report and print the whole response as JSON
+- `--output`, `-o` - Write the JSON to this file (implies `--body`)
+
+Without `--body` it shows the report's ID, time, status and whether a full report
+exists. If the newest report has no full report, `--body` exits with an error.
 
 Replace CLIENT_ID, CLIENT_SECRET, and REPORT_ID with appropriate values.
 
@@ -248,9 +320,9 @@ Tab-separated values for scripting:
 
 ```bash
 python wpsec-cli.py CLIENT_ID CLIENT_SECRET get_sites --quiet
-123	My WordPress Site	https://example.com
-124	Blog Site	https://blog.example.com
-125	Shop Site	https://shop.example.com
+123	My WordPress Site	https://example.com	weekly	secure	2026-12-20 04:11:09	false
+124	Blog Site	https://blog.example.com	daily	vulnerable	2026-12-19 22:01:00	false
+125	Shop Site	https://shop.example.com	monthly	unknown	N/A	true
 ```
 
 ### JSON Output
@@ -265,13 +337,13 @@ python wpsec-cli.py CLIENT_ID CLIENT_SECRET get_report REPORT_ID --output report
 Just run:
 
 ```bash
-docker build -t jonaslejon/wpsec-cli:0.7.1 -t jonaslejon/wpsec-cli:latest .
+docker build -t jonaslejon/wpsec-cli:0.8.0 -t jonaslejon/wpsec-cli:latest .
 ```
 
 Build with SBOM:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build --attest type=sbom --attest type=provenance -t jonaslejon/wpsec-cli:0.7.1 -t jonaslejon/wpsec-cli:latest .
+DOCKER_BUILDKIT=1 docker build --attest type=sbom --attest type=provenance -t jonaslejon/wpsec-cli:0.8.0 -t jonaslejon/wpsec-cli:latest .
 ```
 
 Multi-architecture (amd64 + arm64) build and push, as published to Docker Hub:
@@ -279,7 +351,7 @@ Multi-architecture (amd64 + arm64) build and push, as published to Docker Hub:
 ```bash
 docker buildx build --pull --platform linux/amd64,linux/arm64 \
   --sbom=true --provenance=mode=max \
-  -t jonaslejon/wpsec-cli:0.7.1 -t jonaslejon/wpsec-cli:latest --push .
+  -t jonaslejon/wpsec-cli:0.8.0 -t jonaslejon/wpsec-cli:latest --push .
 ```
 
 ## 🛠️ Advanced Usage
@@ -395,6 +467,7 @@ The CLI includes robust error handling with:
 
 - _Site removal landed in v0.6.0 (`delete_site`)._
 - _Scan scheduling landed in v0.7.0 (`set_schedule`)._
+- _Account, single-site and per-site report commands landed in v0.8.0 (`account`, `get_site`, `latest_report`)._
 
 ## 🤝 Contributing
 
@@ -434,7 +507,18 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## 📊 Version History
 
-### v0.7.1 (Current)
+### v0.8.0 (Current)
+- Added `account` command: plan, sites used and allowed, and whether you can add a site (aliases: `acc`, `plan`)
+- Added `get_site` command: one site with its newest report ID (alias: `site`)
+- Added `latest_report` command: the newest report of a site, with `--body` for the full report (alias: `latest`)
+- `list_reports` is sorted newest first by the API, and gains `--site`, `--status`, `--since`, `--per-page`, `--oldest-first` and `--all`
+- `list_reports` shows each report's status and marks reports that have no full report
+- `get_sites` shows each site's last scan result, last scan time and whether it is paused
+- `get_report` accepts the shorter report IDs the API now issues, and explains a "not found" for summary-only reports
+- `add_site` reports a restored site (re-adding a removed URL) as restored instead of failing
+- Global flags such as `--quiet` now work after `set_schedule`
+
+### v0.7.1
 - `add_site` shows a clear message when your plan does not cover another site, instead of a raw HTTP 403 error
 
 ### v0.7.0
