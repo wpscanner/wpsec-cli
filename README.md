@@ -102,7 +102,15 @@ Read more here: https://hub.docker.com/r/jonaslejon/wpsec-cli
 ```bash
 # Using docker
 docker run --rm jonaslejon/wpsec-cli:latest CLIENT_ID CLIENT_SECRET ping
+
+# Save a report to the current directory: mount it on /work, the container's working
+# directory, and run as your own user so the file is yours
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+  jonaslejon/wpsec-cli:latest CLIENT_ID CLIENT_SECRET get_report REPORT_ID -o report.json
 ```
+
+The image is based on `python:3-alpine` and runs as a non-root user (uid 10001) with no
+setuid or setgid files and no pip; the CLI code is read-only inside the container.
 
 ## 📋 Requirements
 
@@ -334,24 +342,25 @@ python wpsec-cli.py CLIENT_ID CLIENT_SECRET get_report REPORT_ID --output report
 
 ## 🐳 Building Docker Image
 
-Just run:
+Always build with `--pull --no-cache`: the image takes Alpine's security updates at build
+time (`apk upgrade`), and a cached layer would keep the updates of an older build.
 
 ```bash
-docker build -t jonaslejon/wpsec-cli:0.8.0 -t jonaslejon/wpsec-cli:latest .
+docker build --pull --no-cache -t jonaslejon/wpsec-cli:0.8.0 -t jonaslejon/wpsec-cli:latest .
 ```
 
-Build with SBOM:
+Multi-architecture (amd64 + arm64) build and push with SBOM and provenance, as published to Docker Hub:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build --attest type=sbom --attest type=provenance -t jonaslejon/wpsec-cli:0.8.0 -t jonaslejon/wpsec-cli:latest .
-```
-
-Multi-architecture (amd64 + arm64) build and push, as published to Docker Hub:
-
-```bash
-docker buildx build --pull --platform linux/amd64,linux/arm64 \
+docker buildx build --pull --no-cache --platform linux/amd64,linux/arm64 \
   --sbom=true --provenance=mode=max \
   -t jonaslejon/wpsec-cli:0.8.0 -t jonaslejon/wpsec-cli:latest --push .
+```
+
+Scan the result before or after pushing:
+
+```bash
+trivy image --platform linux/amd64 jonaslejon/wpsec-cli:0.8.0
 ```
 
 ## 🛠️ Advanced Usage
@@ -517,6 +526,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - `get_report` accepts the shorter report IDs the API now issues, and explains a "not found" for summary-only reports
 - `add_site` reports a restored site (re-adding a removed URL) as restored instead of failing
 - Global flags such as `--quiet` now work after `set_schedule`
+- Docker image: based on `python:3-alpine` (was Debian slim) and takes Alpine security updates at build time; runs as uid 10001 with no setuid/setgid files and no pip; code is read-only and the working directory is `/work`. Trivy: 0 findings, against 270 (67 HIGH) in the 0.7.1 image
 
 ### v0.7.1
 - `add_site` shows a clear message when your plan does not cover another site, instead of a raw HTTP 403 error
